@@ -1,0 +1,17 @@
+[project]
+name = "twilio-vad"
+version = "0.1.0"
+description = "Twilio Media Streams + Silero VAD"
+requires-python = ">=3.13"
+dependencies = [
+    "audioop-lts>=0.2.2",
+    "fastapi[standard]>=0.141.1",
+    "numpy>=2.0.0",
+    "silero-vad>=6.3",
+    "torch>=2.0.0",
+    "twilio>=9.11.0",
+    "uvicorn>=0.52.1",
+]
+
+[tool.fastapi]
+entrypoint = "stream:app"
