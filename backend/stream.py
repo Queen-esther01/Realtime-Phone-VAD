@@ -9,6 +9,7 @@ Flow:
 
 from __future__ import annotations
 
+import os
 import audioop
 import base64
 import datetime
@@ -27,7 +28,7 @@ from silero_vad import load_silero_vad
 # Config
 # ---------------------------------------------------------------------------
 
-STREAM_WS_URL = "wss://twilio-vad.fastapicloud.dev/ws"
+STREAM_WS_URL = os.getenv("STREAM_WS_URL") or "wss://twilio-vad.fastapicloud.dev/ws"
 SAMPLE_RATE = 8000
 CHUNK_SAMPLES = 256  # Silero requirement at 8 kHz
 SPEECH_THRESHOLD = 0.8
