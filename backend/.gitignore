@@ -3,3 +3,4 @@ __pycache__/
 *.wav
 notes.txt
 .venv/
+.env
