@@ -324,7 +324,7 @@
 				ws.addEventListener("message", (event) => {
 					try {
 						const data = JSON.parse(event.data);
-						console.log(data);
+						// console.log(data);
 						appendEvent(data);
 					} catch {
 						appendEvent({ type: "raw", message: event.data });
