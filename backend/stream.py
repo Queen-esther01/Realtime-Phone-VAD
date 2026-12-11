@@ -9,20 +9,29 @@ Flow:
 
 from __future__ import annotations
 
-import os
+import asyncio
 import audioop
 import base64
 import datetime
 import json
+import os
 import random
+import tempfile
 import time
 import wave
 from pathlib import Path
+from urllib.parse import urlencode
+
+import websockets
+from websockets.asyncio.client import ClientConnection
 
 import numpy as np
 import torch
 from fastapi import FastAPI, Request, Response, WebSocket, WebSocketDisconnect
 from silero_vad import load_silero_vad
+
+from dotenv import load_dotenv
+load_dotenv()
 
 # ---------------------------------------------------------------------------
 # Config
@@ -32,7 +41,10 @@ STREAM_WS_URL = os.getenv("STREAM_WS_URL") or "wss://twilio-vad.fastapicloud.dev
 SAMPLE_RATE = 8000
 CHUNK_SAMPLES = 256  # Silero requirement at 8 kHz
 SPEECH_THRESHOLD = 0.8
-MAX_CALL_SECONDS = 10
+MAX_CALL_SECONDS = 20
+# Keep recordings outside backend/ so fastapi dev's file watcher doesn't reload mid-call
+RECORDINGS_DIR = Path(tempfile.gettempdir()) / "twilio_vad"
+RECORDINGS_DIR.mkdir(parents=True, exist_ok=True)
 
 # ---------------------------------------------------------------------------
 # App + model (loaded once)
@@ -44,6 +56,8 @@ vad_model = load_silero_vad()
 # code → dashboard websocket; websocket → code (for cleanup)
 sessions: dict[str, WebSocket] = {}
 client_codes: dict[WebSocket, str] = {}
+# dashboard code → whether that session wants interim transcripts
+session_interim: dict[str, bool] = {}
 
 # ---------------------------------------------------------------------------
 # Session registry
@@ -60,12 +74,28 @@ def allocate_code() -> str:
 def register_dashboard(ws: WebSocket, code: str) -> None:
 	sessions[code] = ws
 	client_codes[ws] = code
+	session_interim.setdefault(code, False)
 
 
 def unregister_client(ws: WebSocket) -> None:
 	code = client_codes.pop(ws, None)
 	if code is not None:
 		sessions.pop(code, None)
+		session_interim.pop(code, None)
+
+
+def set_session_interim(ws: WebSocket, enabled: bool) -> None:
+	code = client_codes.get(ws)
+	if code is None:
+		return
+	session_interim[code] = bool(enabled)
+	print(f"Interim preference code={code} show_interim={session_interim[code]}", flush=True)
+
+
+def interim_for_code(code: str | None) -> bool:
+	if not code:
+		return False
+	return session_interim.get(code, False)
 
 
 async def send_to_code(code: str | None, event_type: str, message: str, **extra) -> None:
@@ -102,6 +132,9 @@ def open_wav(path: str) -> wave.Wave_write:
 
 def mulaw_to_pcm(mulaw_b64: str) -> bytes:
 	return audioop.ulaw2lin(base64.b64decode(mulaw_b64), 2)
+
+def base64_to_mulaw(base64_str: str) -> bytes:
+	return base64.b64decode(base64_str)
 
 
 def pcm_to_float_tensor(pcm_bytes: bytes) -> torch.Tensor:
@@ -157,6 +190,7 @@ async def start_call(request: Request) -> Response:
 	code = str(form.get("Digits") or "").strip()
 	call_sid = form.get("CallSid")
 	print(f"Code received: {code} (CallSid={call_sid})", flush=True)
+	print(f"Socket URL: {STREAM_WS_URL}", flush=True)
 
 	if code not in sessions:
 		return twiml(
@@ -174,7 +208,7 @@ async def start_call(request: Request) -> Response:
 				<Parameter name="code" value="{code}" />
 			</Stream>
 		</Connect>
-		<Say>The stream has ended. Goodbye.</Say>
+		<!-- <Say>The stream has ended. Goodbye.</Say> -->
 		"""
 	)
 
@@ -194,9 +228,12 @@ class CallStream:
 		self.call_sid: str | None = None
 		self.session_code = self._code_from_event(first_event)
 		self.audio_buffer = np.array([], dtype=np.float32)
+		self.deepgram_ws: ClientConnection | None = None
+		self._deepgram_reader: asyncio.Task | None = None
+		self.show_interim = interim_for_code(self.session_code)
 
 		label = self.session_code or "pending"
-		self.wav_filename = f"vad_recording_{label}.wav"
+		self.wav_filename = str(RECORDINGS_DIR / f"vad_recording_{label}.wav")
 		self.wav_file = open_wav(self.wav_filename)
 
 	@staticmethod
@@ -209,7 +246,7 @@ class CallStream:
 		if not self.session_code or not self.wav_filename.endswith("pending.wav"):
 			return
 		self.wav_file.close()
-		self.wav_filename = f"vad_recording_{self.session_code}.wav"
+		self.wav_filename = str(RECORDINGS_DIR / f"vad_recording_{self.session_code}.wav")
 		self.wav_file = open_wav(self.wav_filename)
 
 	async def process(self, data: dict) -> bool:
@@ -248,6 +285,14 @@ class CallStream:
 			self.session_code = code
 			self._rename_wav_if_needed()
 
+		self.show_interim = interim_for_code(self.session_code)
+		print(
+			f"Connecting to deepgram with show_interim={self.show_interim} "
+			f"code={self.session_code}",
+			flush=True,
+		)
+		await self._connect_deepgram()
+
 		await send_to_code(
 			self.session_code,
 			"info",
@@ -257,6 +302,10 @@ class CallStream:
 
 	async def _on_media(self, data: dict) -> bool:
 		pcm_bytes = mulaw_to_pcm(data["media"]["payload"])
+		mulaw_bytes = base64_to_mulaw(data["media"]["payload"])
+
+		if self.deepgram_ws is not None:
+			await self.deepgram_ws.send(mulaw_bytes)
 
 		if not self.has_seen_media:
 			started = (
@@ -273,7 +322,7 @@ class CallStream:
 			self.has_seen_media = True
 
 		self.wav_file.writeframes(pcm_bytes)
-		await self._run_vad(pcm_bytes)
+		# await self._run_vad(pcm_bytes)
 
 		if self.call_start_time is not None:
 			elapsed = time.time() - self.call_start_time
@@ -287,6 +336,109 @@ class CallStream:
 				return False
 
 		return True
+
+	async def _connect_deepgram(self) -> None:
+		"""Open one Deepgram listen socket for the life of this call."""
+		if self.deepgram_ws is not None:
+			return
+
+		base_url = os.getenv("DEEPGRAM_STT_URL")
+		api_key = os.getenv("DEEPGRAM_API_KEY")
+		if not base_url or not api_key:
+			raise ValueError("DEEPGRAM_STT_URL and DEEPGRAM_API_KEY are required")
+		
+		params = {
+			"model": "nova-2",
+			"encoding": "mulaw",
+			"sample_rate": SAMPLE_RATE,
+			"channels": 1,
+			"punctuate": "true",
+			"interim_results": "true" if self.show_interim else "false",
+			"endpointing": 100,
+			# "smart_format": "true",
+		}
+		if self.show_interim:
+			params["utterance_end_ms"] = 1000
+
+		query = urlencode(params)
+		sep = "&" if "?" in base_url else "?"
+		url = f"{base_url}{sep}{query}"
+		
+		self.deepgram_ws = await websockets.connect(
+			url,
+			additional_headers={"Authorization": f"Token {api_key}"},
+		)
+		self._deepgram_reader = asyncio.create_task(self._read_deepgram())
+		print(f"Deepgram connected for code={self.session_code}", flush=True)
+
+	async def _read_deepgram(self) -> None:
+		"""Drain Deepgram responses so the socket stays healthy; forward finals to the dashboard."""
+		assert self.deepgram_ws is not None
+		try:
+			async for message in self.deepgram_ws:
+				if isinstance(message, bytes):
+					continue
+				payload = json.loads(message)
+				# print(f"Deepgram message: {payload}", flush=True)
+				if payload.get("type") != "Results" and payload.get("type") != "UtteranceEnd":
+					continue
+				if payload.get("type") == "UtteranceEnd":
+					print(f"utterance end: {payload}", flush=True)
+					await send_to_code(
+						self.session_code,
+						"utterance_end",
+						f"User finished speaking",
+						call_sid=self.call_sid,
+					)
+					continue
+				alts = (payload.get("channel") or {}).get("alternatives") or []
+				transcript = (alts[0].get("transcript") if alts else "") or ""
+				if not transcript.strip():
+					continue
+				is_final = bool(payload.get("is_final"))
+				# print(f"Deepgram transcript: {transcript} (is_final={is_final})", flush=True)
+				await send_to_code(
+					self.session_code,
+					f"transcript_{'final' if is_final else 'interim'}",
+					transcript,
+					call_sid=self.call_sid,
+					is_final=is_final,
+				)
+				# speech_final = payload.get("speech_final")
+				# if speech_final:
+				# 	await send_to_code(
+				# 		self.session_code,
+				# 		"speech",
+				# 		f"User finished speaking",
+				# 		call_sid=self.call_sid,
+				# 		speech_final=speech_final,
+				# 	)
+				
+		except asyncio.CancelledError:
+			raise
+		except Exception as error:
+			print(f"Deepgram reader ended: {error}", flush=True)
+
+	async def _close_deepgram(self) -> None:
+		if self._deepgram_reader is not None:
+			self._deepgram_reader.cancel()
+			try:
+				await self._deepgram_reader
+			except asyncio.CancelledError:
+				pass
+			self._deepgram_reader = None
+
+		if self.deepgram_ws is None:
+			return
+		try:
+			await self.deepgram_ws.send(json.dumps({"type": "CloseStream"}))
+		except Exception:
+			pass
+		try:
+			await self.deepgram_ws.close()
+		except Exception:
+			pass
+		self.deepgram_ws = None
 
 	async def _run_vad(self, pcm_bytes: bytes) -> None:
 		chunk = pcm_to_float_tensor(pcm_bytes).numpy()
@@ -306,6 +458,7 @@ class CallStream:
 				)
 
 	async def finalize(self) -> None:
+		await self._close_deepgram()
 		self.wav_file.close()
 
 		await send_to_code(
@@ -366,6 +519,7 @@ async def handle_twilio_stream(ws: WebSocket, first_data: dict) -> None:
 # ---------------------------------------------------------------------------
 
 TWILIO_EVENTS = frozenset({"connected", "start", "media", "closed", "stop"})
+DASHBOARD_EVENTS = frozenset({"toggle_interim"})
 
 
 @app.websocket("/ws")
@@ -387,6 +541,9 @@ async def ws_client(ws: WebSocket) -> None:
 			raw = await ws.receive_text()
 			try:
 				data = json.loads(raw)
+				if data.get("type") == "toggle_interim":
+					set_session_interim(ws, bool(data.get("message")))
+					continue
 			except json.JSONDecodeError:
 				continue
 

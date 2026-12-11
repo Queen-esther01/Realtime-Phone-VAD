@@ -17,6 +17,42 @@
 			--color-danger: #e85d5d;
 		}
 
+		.interim-switch {
+			position: relative;
+			width: 2.5rem;
+			height: 1.4rem;
+			flex-shrink: 0;
+			border-radius: 999px;
+			background: #2a3140;
+			transition: background 0.2s ease;
+		}
+
+		.interim-switch::after {
+			content: "";
+			position: absolute;
+			top: 0.15rem;
+			left: 0.15rem;
+			width: 1.1rem;
+			height: 1.1rem;
+			border-radius: 999px;
+			background: #e8ecf4;
+			transition: transform 0.2s ease;
+		}
+
+		#interim-checkbox:checked + .interim-switch {
+			background: #3dcea7;
+		}
+
+		#interim-checkbox:checked + .interim-switch::after {
+			transform: translateX(1.1rem);
+			background: #0c0e12;
+		}
+
+		#interim-checkbox:focus-visible + .interim-switch {
+			outline: 2px solid #3dcea7;
+			outline-offset: 3px;
+		}
+
 		.stick {
 			width: 120px;
 			height: 160px;
@@ -128,10 +164,13 @@
 				</a>
 				<p class="text-sm text-mute">Then enter this code on the keypad:</p>
 				<p id="session-code" class="font-mono text-5xl tracking-[0.3em] text-accent">····</p>
-				<p class="text-sm text-mute">Speech events from your call appear below. Stick man dances when you speak.</p>
+				<p class="text-sm text-mute">Speech events from your call appear below. 
+					<!-- Stick man dances when you speak. -->
+				</p>
 			</header>
 
-			<div class="flex justify-center" aria-hidden="true">
+			<!-- Uncomment to dance the stick man with the speech events -->
+			<!-- <div class="flex justify-center" aria-hidden="true">
 				<svg
 					id="dancer"
 					class="stick"
@@ -151,7 +190,7 @@
 						<line class="part leg-r" x1="50" y1="78" x2="68" y2="118" />
 					</g>
 				</svg>
-			</div>
+			</div> -->
 
 			<div id="audio-container" class="flex justify-center">
 				<audio id="audio" class="" controls></audio>
@@ -169,6 +208,18 @@
 						<span id="status-text" class="text-mute">Connecting…</span>
 					</div>
 				</div>
+
+				<label
+					for="interim-checkbox"
+					class="flex cursor-pointer items-center justify-between gap-4 rounded-xl border border-line bg-panel px-4 py-3"
+				>
+					<span class="min-w-0">
+						<span class="block text-sm text-text">Show interim transcriptions</span>
+						<span class="mt-0.5 block text-xs text-mute">Live guesses while you are still speaking</span>
+					</span>
+					<input type="checkbox" id="interim-checkbox" class="peer sr-only" />
+					<span class="interim-switch" aria-hidden="true"></span>
+				</label>
 
 				<ul
 					id="feed"
@@ -191,6 +242,7 @@
 			const wss_prod_url = "wss://twilio-vad.fastapicloud.dev";
 			const wss_dev_url = "ws://localhost:8000";
 			const WS_URL = `${location.protocol === "https:" ? wss_prod_url : wss_dev_url}/ws`;
+			let ws = null;
 			console.log(WS_URL);
 			console.log(location.protocol);
 			const phoneEl = document.getElementById("phone");
@@ -206,6 +258,16 @@
 
 			phoneEl.textContent = PHONE_NUMBER;
 			phoneEl.href = `tel:${PHONE_TEL}`;
+
+			const interimCheckbox = document.getElementById("interim-checkbox");
+			let showInterim = false;
+
+			interimCheckbox.addEventListener("change", (event) => {
+				showInterim = event.target.checked;
+				if(statusText.textContent === "Connected") {
+					ws.send(JSON.stringify({ type: "toggle_interim", message: showInterim }));
+				}
+			});
 
 			let analytics = null;
 			try {
@@ -252,6 +314,7 @@
 				const message = data.message ?? JSON.stringify(data);
 				const time = new Date().toLocaleTimeString();
 
+				// handle code event
 				if (String(type).toLowerCase() === "code" && data.code) {
 					myCode = String(data.code);
 					sessionCodeEl.textContent = myCode;
@@ -271,16 +334,18 @@
 				const li = document.createElement("li");
 				li.className = "border-b border-line/60 pb-2 last:border-0 last:pb-0";
 
-				if (String(type).toLowerCase() === "speech") {
-					pulseDance();
-					const now = Date.now();
-					if (now - lastSpeechTrackedAt > 5000) {
-						lastSpeechTrackedAt = now;
-						track("speech_detected");
-					}
-				}
+				// handle speech event
+				// if (String(type).toLowerCase() === "speech") {
+				// 	pulseDance();
+				// 	const now = Date.now();
+				// 	if (now - lastSpeechTrackedAt > 5000) {
+				// 		lastSpeechTrackedAt = now;
+				// 		track("speech_detected");
+				// 	}
+				// }
 
-				const recording = data.type === "recording" && data.message_count > 0 ? data.recording : null;
+				// handle recording event
+				const recording = type.toLowerCase() === "recording" && data.message_count > 0 ? data.recording : null;
 				if (recording) {
 					audio.src = recording;
 					// audio.play();
@@ -311,7 +376,7 @@
 
 			function connect() {
 				setStatus("connecting", "Connecting…");
-				const ws = new WebSocket(WS_URL);
+				ws = new WebSocket(WS_URL);
 
 				ws.addEventListener("open", () => {
 					setStatus("open", "Connected");
