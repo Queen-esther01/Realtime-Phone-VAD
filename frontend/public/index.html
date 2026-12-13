@@ -118,6 +118,61 @@
 			animation: leg-r-kick 0.4s ease-in-out infinite;
 		}
 
+		.feed-md :where(p) {
+			margin: 0.25rem 0;
+		}
+
+		.feed-md :where(p:first-child) {
+			margin-top: 0;
+		}
+
+		.feed-md :where(p:last-child) {
+			margin-bottom: 0;
+		}
+
+		.feed-md :where(ul, ol) {
+			margin: 0.25rem 0;
+			padding-left: 1.25rem;
+		}
+
+		.feed-md :where(ul) {
+			list-style: disc;
+		}
+
+		.feed-md :where(ol) {
+			list-style: decimal;
+		}
+
+		.feed-md :where(strong) {
+			font-weight: 700;
+			color: #fff;
+		}
+
+		.feed-md :where(a) {
+			color: #3dcea7;
+			text-decoration: underline;
+		}
+
+		.feed-md :where(code) {
+			border-radius: 0.25rem;
+			background: #0c0e12;
+			padding: 0.1rem 0.3rem;
+			font-size: 0.85em;
+		}
+
+		.feed-md :where(pre) {
+			margin: 0.4rem 0;
+			overflow-x: auto;
+			border-radius: 0.5rem;
+			background: #0c0e12;
+			padding: 0.6rem 0.75rem;
+		}
+
+		.feed-md :where(pre code) {
+			padding: 0;
+			background: transparent;
+		}
+
 		@keyframes body-dance {
 			0%, 100% { transform: translateY(0) rotate(-8deg); }
 			25% { transform: translateY(-18px) rotate(4deg); }
@@ -231,14 +286,17 @@
 		</main>
 
 		<!-- Firebase Analytics (works when served via Firebase Hosting) -->
+		<script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
+		<script src="https://cdn.jsdelivr.net/npm/dompurify@3/dist/purify.min.js"></script>
 		<script src="/__/firebase/13.4.0/firebase-app-compat.js"></script>
 		<script src="/__/firebase/13.4.0/firebase-analytics-compat.js"></script>
 		<script src="/__/firebase/init.js"></script>
 
 		<script>
 			// Edit these later
-			const PHONE_NUMBER = "+44-333-0410286";
-			const PHONE_TEL = "+443330410286";
+			const PHONE_NUMBER = location.protocol === "https:" ? "+44-333-0410286" : "+44-161-5701039";
+			const PHONE_TEL = location.protocol === "https:" ? "+443330410286" : "+441615701039";
+
 			const wss_prod_url = "wss://twilio-vad.fastapicloud.dev";
 			const wss_dev_url = "ws://localhost:8000";
 			const WS_URL = `${location.protocol === "https:" ? wss_prod_url : wss_dev_url}/ws`;
@@ -360,7 +418,7 @@
 						<span class="text-accent">${escapeHtml(String(type))}</span>
 						<span class="text-xs text-mute">${time}</span>
 					</div>
-					<p class="mt-0.5 text-text">${escapeHtml(String(message))}</p>
+					<div class="feed-md mt-0.5 text-text">${renderMarkdown(message)}</div>
 				`;
 
 				feedEl.prepend(li);
@@ -372,6 +430,11 @@
 				.replaceAll("<", "&lt;")
 				.replaceAll(">", "&gt;")
 				.replaceAll('"', "&quot;");
+			}
+
+			function renderMarkdown(value) {
+				const html = marked.parse(String(value), { breaks: true });
+				return DOMPurify.sanitize(html);
 			}
 
 			function connect() {

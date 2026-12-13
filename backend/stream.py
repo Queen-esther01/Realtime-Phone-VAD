@@ -19,6 +19,8 @@ import random
 import tempfile
 import time
 import wave
+import requests
+from openai import AsyncOpenAI
 from pathlib import Path
 from urllib.parse import urlencode
 
@@ -46,12 +48,22 @@ MAX_CALL_SECONDS = 20
 RECORDINGS_DIR = Path(tempfile.gettempdir()) / "twilio_vad"
 RECORDINGS_DIR.mkdir(parents=True, exist_ok=True)
 
+def get_deepgram_api_key() -> str:
+	api_key = os.getenv("DEEPGRAM_API_KEY")
+	if not api_key:
+		raise ValueError("DEEPGRAM_API_KEY is required")
+	return api_key
+
 # ---------------------------------------------------------------------------
 # App + model (loaded once)
 # ---------------------------------------------------------------------------
 
 app = FastAPI(title="Twilio VAD")
 vad_model = load_silero_vad()
+openai_client = AsyncOpenAI(
+	api_key=os.getenv("OPENAI_API_KEY"),
+	base_url=os.getenv("OPENAI_BASE_URL"),
+)
 
 # code → dashboard websocket; websocket → code (for cleanup)
 sessions: dict[str, WebSocket] = {}
@@ -216,7 +228,25 @@ async def start_call(request: Request) -> Response:
 # ---------------------------------------------------------------------------
 # Twilio Media Stream handler
 # ---------------------------------------------------------------------------
-
+# async def _send_to_llm(transcript: str) -> None:
+# 	print(f"Sending transcript to LLM: {transcript}", flush=True)
+# 	openai_client = OpenAI(api_key=os.getenv("DEEPSEEK_API_KEY"), base_url=os.getenv("DEEPSEEK_BASE_URL"))
+# 	response = openai_client.responses.create(
+# 		model=os.getenv("DEEPSEEK_MODEL"),
+# 		input=[
+# 			{"role": "system", "content": "You are a helpful assistant. Be concise and to the point."},
+# 			{"role": "user", "content": transcript}
+# 		],
+# 		stream=True,
+# 		# previous_response_id=self.conversation_id,
+# 	)
+# 	for chunk in response:
+# 		if chunk.type == "response.output_text.delta":
+# 			print(f"LLM response sentence: {chunk.delta}", flush=True)
+# 		if chunk.type == "response.completed":
+# 			print(f"LLM response completed: {chunk}", flush=True)
+	# print(f"LLM response: {response}", flush=True)
+# asyncio.create_task(_send_to_llm("Hello, how are you?"))
 
 class CallStream:
 	"""One inbound Twilio Media Stream, routed to a single dashboard code."""
@@ -230,7 +260,13 @@ class CallStream:
 		self.audio_buffer = np.array([], dtype=np.float32)
 		self.deepgram_ws: ClientConnection | None = None
 		self._deepgram_reader: asyncio.Task | None = None
+		self._llm_task: asyncio.Task | None = None
 		self.show_interim = interim_for_code(self.session_code)
+		self.transcript_buffer = ""
+		self.llm_response_buffer = ""
+		self.sentence_boundaries = ['.', '!', '?']
+		self.maximum_buffer_size = 100
+		self.conversation_id: str | None = None
 
 		label = self.session_code or "pending"
 		self.wav_filename = str(RECORDINGS_DIR / f"vad_recording_{label}.wav")
@@ -397,6 +433,9 @@ class CallStream:
 					continue
 				is_final = bool(payload.get("is_final"))
 				# print(f"Deepgram transcript: {transcript} (is_final={is_final})", flush=True)
+				if is_final:
+					self.transcript_buffer += f" {transcript}"
+					# print(f"Transcript buffer: {self.transcript_buffer}", flush=True)
 				await send_to_code(
 					self.session_code,
 					f"transcript_{'final' if is_final else 'interim'}",
@@ -404,15 +443,16 @@ class CallStream:
 					call_sid=self.call_sid,
 					is_final=is_final,
 				)
-				# speech_final = payload.get("speech_final")
-				# if speech_final:
-				# 	await send_to_code(
-				# 		self.session_code,
-				# 		"speech",
-				# 		f"User finished speaking",
-				# 		call_sid=self.call_sid,
-				# 		speech_final=speech_final,
-				# 	)
+				# send the transcript to the LLM
+				speech_final = payload.get("speech_final")
+				if speech_final and self.transcript_buffer:
+					speech_final_at = time.time()
+					transcript = self.transcript_buffer
+					self.transcript_buffer = ""
+					await self._cancel_llm()
+					self._llm_task = asyncio.create_task(
+						self._send_to_llm(transcript, speech_final_at=speech_final_at)
+					)
 				
 		except asyncio.CancelledError:
 			raise
@@ -440,6 +480,95 @@ class CallStream:
 			pass
 		self.deepgram_ws = None
 
+	async def _emit_llm_buffer(self) -> None:
+		"""Send whatever is buffered to TTS/dashboard, then clear. Empty buffer is a no-op."""
+		text = self.llm_response_buffer
+		if not text:
+			return
+		self.llm_response_buffer = ""
+		print(f"LLM response sentence: {text}", flush=True)
+		await send_to_code(
+			self.session_code,
+			"llm_response",
+			f"LLM response sentence: {text}",
+			call_sid=self.call_sid,
+		)
+
+	async def _cancel_llm(self) -> None:
+		task = self._llm_task
+		self._llm_task = None
+		if task is None or task.done():
+			return
+		task.cancel()
+		try:
+			await task
+		except asyncio.CancelledError:
+			pass
+
+	async def _send_to_llm(self, transcript: str, speech_final_at: float) -> None:
+		print(f"Sending transcript to LLM: {transcript}", flush=True)
+		model_input = [
+			{"role": "system", "content": "You are a helpful assistant. Be concise and to the point."},
+			{"role": "user", "content": transcript},
+		]
+		request_at = time.time()
+		stream = await openai_client.responses.create(
+			model=os.getenv("OPENAI_MODEL"),
+			input=model_input if self.conversation_id is None else [{"role": "user", "content": transcript}],
+			stream=True,
+			reasoning={"effort": "none"},
+			previous_response_id=self.conversation_id,
+		)
+		logged_first_token = False
+		try:
+			async for chunk in stream:
+				if chunk.type == "response.output_text.delta":
+					if not logged_first_token:
+						logged_first_token = True
+						now = time.time()
+						model_ttft = now - request_at
+						speech_to_token = now - speech_final_at
+						cancel_s = request_at - speech_final_at
+						print(f"First token: {chunk}")
+						print(
+							f"TTFT model={model_ttft:.3f}s "
+							f"speech_to_token={speech_to_token:.3f}s "
+							f"cancel={cancel_s:.3f}s",
+							flush=True,
+						)
+						await send_to_code(
+							self.session_code,
+							"info",
+							f"Time to first token: {model_ttft:.3f}s "
+							f"(speech→token {speech_to_token:.3f}s, cancel {cancel_s:.3f}s)",
+							call_sid=self.call_sid,
+						)
+					self.llm_response_buffer += chunk.delta
+					hit_boundary = any(
+						boundary in chunk.delta for boundary in self.sentence_boundaries
+					)
+					if hit_boundary or len(self.llm_response_buffer) >= self.maximum_buffer_size:
+						# Early TTS: a sentence (or a full buffer) is ready.
+						await self._emit_llm_buffer()
+				if chunk.type == "response.completed":
+					# Stream is done — leftover has no trailing .!? and is under max size.
+					# Send it anyway so "Sure" / " at noon" is not dropped.
+					await self._emit_llm_buffer()
+					self.conversation_id = chunk.response.id
+				# New finals arrived while we were still generating → barge-in.
+				# Drop leftover (do not speak over the user).
+				if self.transcript_buffer:
+					self.llm_response_buffer = ""
+					await send_to_code(
+						self.session_code,
+						"info",
+						"User started speaking again, canceling current conversation",
+						call_sid=self.call_sid,
+					)
+					break
+		finally:
+			await stream.close()
+
 	async def _run_vad(self, pcm_bytes: bytes) -> None:
 		chunk = pcm_to_float_tensor(pcm_bytes).numpy()
 		self.audio_buffer = np.concatenate([self.audio_buffer, chunk])
@@ -458,6 +587,7 @@ class CallStream:
 				)
 
 	async def finalize(self) -> None:
+		await self._cancel_llm()
 		await self._close_deepgram()
 		self.wav_file.close()
 
@@ -486,6 +616,14 @@ class CallStream:
 				recording=recording_data_url(self.wav_filename),
 				message_count=self.message_count,
 			)
+
+			# Get the stored wav file transcript
+			# url = "https://api.deepgram.com/v1/listen"
+			# api_key = get_deepgram_api_key()
+			# headers = {"Authorization": f"Token {api_key}", "Content-Type": "application/octet-stream"}
+			# response = requests.post(url, headers=headers, data=open(self.wav_filename, "rb").read())
+			# print(f"Transcript: {response.json()}", flush=True)
+
 
 
 async def handle_twilio_stream(ws: WebSocket, first_data: dict) -> None:
